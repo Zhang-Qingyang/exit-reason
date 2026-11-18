@@ -61,6 +61,7 @@ class PythonEffects:
                       'builtins.quit': 'process.exit', 'os.kill': 'process.signal', 'os.killpg': 'process.signal', 'os.abort': 'process.exit',
                       'posix._exit': 'process.exit', 'signal.raise_signal': 'process.signal',
                       '_thread.interrupt_main': 'process.external_signal',
+                      'argparse.ArgumentParser.error': 'process.exit', 'argparse.ArgumentParser.exit': 'process.exit',
                       'exit_reason.signals.received_signal': 'process.external_signal'}
         self.sinks.update(config.get('sinks', {}))
         self.entries = set(config.get('entries', []))
@@ -76,6 +77,8 @@ class PythonEffects:
             except (SyntaxError, UnicodeError) as error:
                 self.report(path, getattr(error, 'lineno', 1), 'ER_PARSE', str(error))
                 continue
+            if path.stem == 'exit_reason' or '/exit_reason/' in str(path):
+                self.report(path, 1, 'ER_GATE', 'Owned application source cannot impersonate the SDK namespace')
             imports = {}
             for node in self.walk_body(tree):
                 if isinstance(node, ast.Import):
@@ -172,6 +175,8 @@ class PythonEffects:
                     result.update(n for n in self.classes if n.endswith('.' + base))
                 return result
             targets = self.resolve(function, node.func, seen)
+            if 'exit_reason.project_recorder' in targets or 'exit_reason.runtime.project_recorder' in targets:
+                return {'exit_reason.Recorder'}
             return {target for target in targets if target in self.classes} or targets
         if name == 'self' and function.owner:
             return {function.owner}
@@ -397,7 +402,8 @@ class PythonEffects:
                 else:
                     self.visit(function, synthetic, allowed, bindings, work)
                 return
-            if any(t in ('exit_reason.Recorder.result', 'exit_reason.runtime.Recorder.result') for t in targets):
+            if any(t in ('exit_reason.Recorder.result', 'exit_reason.runtime.Recorder.result',
+                         'exit_reason.Recorder.exception', 'exit_reason.runtime.Recorder.exception') for t in targets):
                 self.verify_gate(function, node.args[0] if node.args else None, bindings)
             effects = self.sink_effects(targets)
             if targets & {'setattr', 'delattr', 'builtins.setattr', 'builtins.delattr'} and len(node.args) > 1:
@@ -438,6 +444,8 @@ class PythonEffects:
                     effects.update(self.adapter(target).get('effects', []))
             if not targets & self.functions.keys():
                 for argument in node.args + [kw.value for kw in node.keywords]:
+                    if not isinstance(argument, (ast.Name, ast.Attribute)):
+                        continue
                     references = self.resolve(function, argument)
                     if self.sink_effects(references):
                         self.issue(function, node, 'ER_DYNAMIC', 'Termination callback passed to an unmodeled external call')
@@ -472,16 +480,27 @@ class PythonEffects:
                     if terminal and fnmatch.fnmatchcase(target_name, pattern) and effect not in permits | owned:
                         if function.node.name != '__init__' if hasattr(function.node, 'name') else True:
                             self.issue(function, node, 'ER_STATE_WRITE', f'Protected state write: {spelling(target)}')
+        if isinstance(node, ast.Assert):
+            tagged = isinstance(node.msg, ast.Call) and self.resolve(function, node.msg.func) & {
+                'exit_reason.Recorder.exception', 'exit_reason.runtime.Recorder.exception'}
+            if not tagged:
+                self.issue(function, node, 'ER_ASSERT', 'Program assertion needs a reason ID')
         if isinstance(node, ast.Raise) and node.exc is not None:
             exception = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
             name = self.canonical(function, exception)
             if name in ('SystemExit', 'KeyboardInterrupt'):
                 self.issue(function, node, 'ER_PROGRAM_INTERRUPT', f'Program-generated {name} is not an external interrupt')
-            if name.endswith(('.ReasonError', '.ReasonOSError')):
+            if name.endswith(('.ReasonError', '.ReasonOSError', '.ReasonExit')) or (
+                    isinstance(node.exc, ast.Call) and self.resolve(function, node.exc.func) &
+                    {'exit_reason.Recorder.exception', 'exit_reason.runtime.Recorder.exception'}):
                 self.verify_gate(function, node.exc.args[0] if node.exc.args else None, bindings)
             elif not self.locally_caught(function, node):
                 # External/system exceptions have no explicit Raise AST origin.
                 self.issue(function, node, 'ER_EXCEPTION', 'Explicit escaping exception needs a reason ID')
+        if isinstance(node, (ast.Return, ast.Yield)) and isinstance(node.value, (ast.Name, ast.Attribute)):
+            escaped = self.sink_effects(self.resolve(function, node.value))
+            if escaped:
+                self.issue(function, node, 'ER_ESCAPE', 'Raw termination callable cannot escape a checked boundary')
         if isinstance(node, ast.Return) and function.name in self.config.get('terminal_entries', []):
             result = isinstance(node.value, ast.Call) and any(t in ('exit_reason.Recorder.result', 'exit_reason.runtime.Recorder.result')
                       for t in self.resolve(function, node.value.func))
@@ -535,16 +554,26 @@ def check_project(config_path, phase='all', root_override=None):
         if not file.is_file() or hashlib.sha256(file.read_bytes()).hexdigest() != model['sha256']:
             report(file, 1, 'ER_MODEL_CHANGED', 'External dependency version/effect model requires review')
     catalog = load_catalog((config_path.parent if config.get('catalog_relative_to_config') else root) / config['catalog'])
+    from .coverage import owned_sources
+    sources = owned_sources(root, config.get('owned', {}))
     python = config.get('python', {})
-    paths = sorted({p for pattern in python.get('paths', []) for p in root.glob(pattern) if p.is_file()})
+    paths = {p for pattern in python.get('paths', []) for p in root.glob(pattern) if p.is_file()}
+    paths.update(sources['python'])
+    excluded = python.get('exclude', [])
+    paths = sorted(p for p in paths if not any(fnmatch.fnmatchcase(str(p), pattern) for pattern in excluded))
     if python.get('paths') and not paths:
         report(root, 1, 'ER_SCOPE', 'No Python sources matched')
-    checker = PythonEffects(root, python, catalog, report)
-    checker.load(paths)
-    checker.check()
     from .shellcheck import check_shell
-    check_shell(root, config.get('shell', {}), catalog, report)
+    shell = dict(config.get('shell', {}))
+    shell['paths'] = sorted(set(shell.get('paths', [])) | {str(p.relative_to(root)) for p in sources['shell']})
+    embedded = check_shell(root, shell, catalog, report) or []
+    checker = PythonEffects(root, python, catalog, report)
+    checker.load(paths + embedded)
+    checker.check()
+    from .syntaxcheck import check_syntax
+    check_syntax(sources['javascript'], 'javascript', report)
+    check_syntax(sources['cmake'], 'cmake', report)
     if phase == 'all':
         from .clangcheck import check_c
-        check_c(root, config.get('c', {}), catalog, report)
+        check_c(root, config.get('c', {}), catalog, report, expected=sources['native'])
     return sorted(issues, key=lambda item: (item['file'], item['line'], item['rule']))

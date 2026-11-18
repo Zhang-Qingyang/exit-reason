@@ -156,6 +156,75 @@ class Checker(unittest.TestCase):
             del node.type_params
         self.assertEqual(syntax_hash(node), expected)
 
+    def test_owned_discovery_checks_a_new_file_without_glob_registration(self):
+        self.config['owned'] = {'roots':['src']}
+        (self.root / 'src').mkdir()
+        (self.root / 'src/new_worker.py').write_text('import os\ndef f():\n os._exit(4)\n')
+        self.assertIn('ER_UNCONTROLLED', self.rules(''))
+
+    def test_embedded_python_exit_is_checked(self):
+        self.config['shell'] = {'paths':['run.sh']}
+        (self.root / 'run.sh').write_text("python3 - <<'PY'\nimport sys\nsys.exit(3)\nPY\n")
+        self.assertIn('ER_UNCONTROLLED', self.rules(''))
+
+    def test_reason_status_is_consumed_by_the_return(self):
+        self.config['shell'] = {'paths':['run.sh']}
+        (self.root / 'run.sh').write_text('return "$(reason_status STOP 3)"\n')
+        self.assertEqual(self.check(''), [])
+        (self.root / 'run.sh').write_text('reason_status STOP 3\nreturn 3\n')
+        self.assertIn('ER_UNCONTROLLED', self.rules(''))
+
+    def test_project_recorder_and_reason_exit_are_checked(self):
+        source = "from exit_reason import project_recorder\nr=project_recorder(__file__,'app')\ndef f():\n raise r.exception('STOP','bad',kind='exit')\n"
+        self.assertEqual(self.check(source), [])
+        self.assertIn('ER_REASON', self.rules(source.replace("'STOP'", "'NEW'")))
+
+    def test_javascript_and_cmake_termination_are_not_silently_omitted(self):
+        self.config['owned'] = {'roots':['src']}
+        (self.root / 'src').mkdir()
+        (self.root / 'src/ui.js').write_text('process.exit(2);')
+        (self.root / 'src/CMakeLists.txt').write_text('message(FATAL_ERROR "bad")')
+        self.assertIn('ER_UNCONTROLLED', self.rules(''))
+
+    def test_native_gate_consumes_a_reason_at_the_shutdown(self):
+        import exit_reason
+        include = Path(exit_reason.__file__).parent / 'include'
+        self.catalog['STOP']['effects'] = ['node.shutdown']
+        (self.root / 'catalog.json').write_text(json.dumps(self.catalog))
+        self.config['c'] = {'units':[{'file':'sample.cpp','arguments':['-std=c++17','-I'+str(include)]}]}
+        (self.root / 'sample.cpp').write_text('#include <exit_reason.hpp>\nnamespace rclcpp {void shutdown();}\nvoid f(){exit_reason::run("STOP", [] { rclcpp::shutdown(); });}\n')
+        self.assertEqual(self.check(''), [])
+        (self.root / 'sample.cpp').write_text('namespace rclcpp {void shutdown();}\nvoid f(){rclcpp::shutdown();}\n')
+        self.assertIn('ER_UNCONTROLLED', self.rules(''))
+
+    def test_program_assertion_requires_a_reason(self):
+        self.assertIn('ER_ASSERT', self.rules('def f():\n assert False\n'))
+
+    def test_raw_exit_callable_cannot_escape_a_factory(self):
+        self.assertIn('ER_ESCAPE', self.rules('import os\ndef factory():\n return os._exit\n'))
+
+    def test_native_command_evaluation_is_not_an_exit_bypass(self):
+        self.config['c'] = {'units':[{'file':'sample.c','arguments':['-std=c11']}]}
+        (self.root / 'sample.c').write_text('#include <stdlib.h>\nvoid f(){system("kill -TERM 123");}\n')
+        self.assertIn('ER_DYNAMIC', self.rules(''))
+
+    def test_unreferenced_owned_header_is_still_checked(self):
+        self.config['owned'] = {'roots':['src']}
+        (self.root / 'src').mkdir()
+        (self.root / 'src/sample.cpp').write_text('void f(){}')
+        (self.root / 'src/unused.hpp').write_text('#include <cstdlib>\ninline void quit(){std::exit(3);}\n')
+        self.config['c'] = {'units':[{'file':'src/sample.cpp','arguments':['-std=c++17']}]}
+        self.assertIn('ER_UNCONTROLLED', self.rules(''))
+
+    def test_owned_native_file_without_compiler_configuration_is_an_error(self):
+        self.config['owned'] = {'roots':['src']}
+        (self.root / 'src').mkdir()
+        (self.root / 'src/new.cpp').write_text('void f(){}')
+        self.assertIn('ER_COVERAGE', self.rules(''))
+
+    def test_cli_validation_exit_requires_a_boundary(self):
+        self.assertIn('ER_UNCONTROLLED', self.rules("import argparse\ndef f():\n p=argparse.ArgumentParser()\n p.error('bad')\n"))
+
     def test_native_and_shell_bypasses(self):
         self.config['python']['paths'] = []
         (self.root / 'sample.c').write_text('#include <stdlib.h>\nvoid task(void){exit(1);}\n')

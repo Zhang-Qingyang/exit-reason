@@ -4,8 +4,9 @@ from pathlib import Path
 
 
 def check_shell(root, config, catalog, report):
+    embedded = []
     if not config:
-        return
+        return embedded
     try:
         from tree_sitter import Language, Parser
         import tree_sitter_bash
@@ -15,6 +16,8 @@ def check_shell(root, config, catalog, report):
         report(root, 1, 'ER_SHELL', 'Install exit-reason[check] to parse shell sources')
         return
     parser = Parser(Language(tree_sitter_bash.language()))
+
+    from .coverage import EmbeddedSource
 
     def parse(path, source, offset=0):
         tree = parser.parse(source.encode())
@@ -35,13 +38,21 @@ def check_shell(root, config, catalog, report):
 
         def walk(node):
             if node.type == 'command':
-                check_command(path, offset + node.start_point.row + 1, words_for(node))
+                words = words_for(node)
+                if any(Path(w).name in ('python', 'python3') or w.endswith('/python') or w.endswith('/python3') for w in words) and '-c' in words:
+                    position = words.index('-c') + 1
+                    if position < len(words):
+                        embedded.append(EmbeddedSource(path, words[position], offset + node.start_point.row + 1))
+                else:
+                    check_command(path, offset + node.start_point.row + 1, words)
             if node.type == 'heredoc_body':
                 statement = node.parent.parent
                 command = next((c for c in statement.named_children if c.type == 'command'), None)
                 names = words_for(command) if command else []
                 if any(n in ('bash', 'sh') for n in names):
                     parse(path, node.text.decode(), offset + node.start_point.row)
+                elif any(Path(n).name in ('python', 'python3') or n.endswith('/python') or n.endswith('/python3') for n in names):
+                    embedded.append(EmbeddedSource(path, node.text.decode(), offset + node.start_point.row + 1))
                 elif not any(n in ('cat', 'printf') for n in names):
                     report(path, offset + node.start_point.row + 1, 'ER_DYNAMIC',
                            'Embedded program needs its own checked source file')
@@ -54,6 +65,13 @@ def check_shell(root, config, catalog, report):
         if not words:
             return
         permitted = False
+        if words[0] in ('reason_exit', 'reason_status'):
+            code = words[1] if len(words) > 1 else None
+            if code not in catalog or catalog[code]['scope'] != 'process':
+                report(path, line, 'ER_REASON', f'Invalid shell reason: {code}')
+            return
+        if words[0] == 'return' and len(words) == 2 and re.fullmatch(r'\$\(reason_status [A-Z_]+ [^)]*\)', words[1]):
+            return
         if len(words) >= 4 and words[1:4] == ['-m', 'exit_reason', 'exec']:
             try:
                 separator = words.index('--', 4)
@@ -70,7 +88,7 @@ def check_shell(root, config, catalog, report):
         names = [Path(word).name for word in words]
         stopping = (any(n in ('kill', 'killall', 'pkill') for n in names) or
                     ('systemctl' in names and any(w in ('stop', 'restart', 'kill') for w in words)) or
-                    (names[0] == 'exit' and words[1:] != ['0']))
+                    (names[0] == 'exit') or (names[0] == 'return' and words[1:] and words[1:] != ['0']))
         if stopping and not permitted:
             report(path, line, 'ER_UNCONTROLLED', 'Shell termination must consume a reason through exit-reason exec')
         interpreters = ('python', 'python3', 'perl', 'ruby', 'node')
@@ -78,9 +96,10 @@ def check_shell(root, config, catalog, report):
         if names[0] == 'eval' or embedded or (names[0] in ('bash', 'sh') and '-c' in words):
             report(path, line, 'ER_DYNAMIC', 'Dynamic shell evaluation needs an explicit bounded model')
         if words[0].startswith('$') and not (words[0] == '$EXIT_REASON_PYTHON' and words[1:3] == ['-m', 'exit_reason']) and words[0] not in config.get('launchers', []):
-            report(path, line, 'ER_DYNAMIC', 'Unresolved shell executable')
+            report(path, line, 'ER_DYNAMIC', f'Unresolved shell executable: {words[0]}')
 
-    for pattern in config.get('paths', []):
+    patterns = config.get('paths', [])
+    for pattern in patterns:
         paths = sorted(root.glob(pattern))
         if not paths:
             report(root, 1, 'ER_SCOPE', f'No shell sources matched {pattern}')
@@ -98,3 +117,5 @@ def check_shell(root, config, catalog, report):
                             parse(path, step['run'])
             else:
                 parse(path, text)
+
+    return embedded

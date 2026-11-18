@@ -96,6 +96,14 @@ class Runtime(unittest.TestCase):
             writer.join()
             self.assertEqual(read_snapshots(directory)[0]['events'][-1]['code'], 'STOP')
 
+    def test_reason_exit_preserves_original_systemexit_status(self):
+        recorder = Recorder(CATALOG, 'exit')
+        error = recorder.exception('STOP', 'original startup error', kind='exit')
+        self.assertIsInstance(error, SystemExit)
+        self.assertEqual(error.code, 'original startup error')
+        self.assertEqual(error.reason_id, 'STOP')
+        self.assertEqual(recorder.latest()['code'], 'STOP')
+
     def test_reason_error_preserves_existing_exception_handlers(self):
         error = ReasonError('STOP', 'original message')
         self.assertIsInstance(error, ValueError)

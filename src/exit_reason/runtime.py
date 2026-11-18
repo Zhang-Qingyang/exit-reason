@@ -25,6 +25,12 @@ class ReasonOSError(OSError):
         self.code = code
 
 
+class ReasonExit(SystemExit):
+    def __init__(self, reason_id, status):
+        super().__init__(status)
+        self.reason_id = reason_id
+
+
 def load_catalog(path):
     data = json.loads(Path(path).read_text())
     entries = data.get('reasons', data)
@@ -125,7 +131,17 @@ class Recorder:
                     incident_id=incident_id, caused_by=caused_by)
         return action(*args, **kwargs)
 
+    def exception(self, code, message, kind='error'):
+        self.record(code, evidence={'message': str(message)})
+        if kind == 'exit':
+            return ReasonExit(code, message)
+        if kind == 'os':
+            return ReasonOSError(code, message)
+        return ReasonError(code, message)
+
     def result(self, code, value=None, **context):
+        if 'evidence' not in context:
+            context['evidence'] = {'return_value': value}
         self.record(code, **context)
         return value
 
@@ -213,3 +229,14 @@ class Recorder:
         self.pending.set()
         if self.thread:
             self.thread.join(timeout=1.)
+
+
+def project_recorder(file, component):
+    configured = os.environ.get('NAV_EXIT_CATALOG') or os.environ.get('EXIT_REASON_CATALOG')
+    catalog = configured or next((root / 'config/exit-reasons.json'
+                                 for root in Path(file).resolve().parents
+                                 if (root / 'config/exit-reasons.json').is_file()), None)
+    if catalog is None:
+        raise ValueError('Project exit reason catalog not found')
+    directory = os.environ.get('NAV_EXIT_DIR') or os.environ.get('EXIT_REASON_DIR')
+    return Recorder(catalog, component, directory, journal=True)
