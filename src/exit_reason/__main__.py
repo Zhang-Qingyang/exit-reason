@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import sys
 import subprocess
+import time
 
 from .runtime import Recorder, load_catalog, read_snapshots
 
@@ -19,6 +20,7 @@ def main():
     check.add_argument('--json', action='store_true')
     check.add_argument('--root', type=Path)
     check.add_argument('--phase', choices=('source', 'all'), default='all')
+    check.add_argument('--quiet', action='store_true', help='hide progress on stderr')
     emit = sub.add_parser('emit')
     emit.add_argument('--catalog', required=True)
     emit.add_argument('--directory', required=True)
@@ -37,7 +39,11 @@ def main():
         return 0
     if args.command == 'check':
         from .checker import check_project
-        issues = check_project(args.config, phase=args.phase, root_override=args.root)
+        started = time.monotonic()
+        def progress(message):
+            print(f'[exit-reason {time.monotonic() - started:.1f}s] {message}', file=sys.stderr, flush=True)
+        issues = check_project(args.config, phase=args.phase, root_override=args.root,
+                               progress=None if args.quiet else progress)
         if args.json:
             print(json.dumps(issues, ensure_ascii=False, indent=2))
         else:

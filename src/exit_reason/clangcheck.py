@@ -6,6 +6,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import time
 from functools import lru_cache
 
 
@@ -72,6 +73,8 @@ def units_for(root, config, report):
             continue
         for unit in json.loads(file.read_text()):
             path = Path(unit['file']).resolve()
+            if not path.is_relative_to(root):
+                continue
             if config.get('include') and not any(fnmatch.fnmatchcase(str(path), pattern) for pattern in config['include']):
                 continue
             if any(fnmatch.fnmatchcase(str(path), pattern) for pattern in config.get('exclude', [])):
@@ -120,7 +123,7 @@ def self_gate(ancestors, catalog, qualified_name, config, sink):
     return False
 
 
-def check_c(root, config, catalog, report, expected=()):
+def check_c(root, config, catalog, report, expected=(), progress=None):
     if not config:
         if expected:
             report(root, 1, 'ER_COVERAGE', 'Owned native sources have no compiler configuration')
@@ -161,8 +164,12 @@ def check_c(root, config, catalog, report, expected=()):
             report(replacement, 1, 'ER_MODEL_CHANGED', 'Platform replacement header changed')
         header_models.append((str(file), replacement.read_text()))
     covered = set()
-    for unit in units:
+    for position, unit in enumerate(units, 1):
         path = (root / unit['file']).resolve()
+        started = time.monotonic()
+        label = str(path.relative_to(root)) if path.is_relative_to(root) else str(path)
+        if progress:
+            progress(f'C/C++ [{position}/{len(units)}] parsing {label}')
         args = list(unit.get('arguments', [])) + list(config.get('analysis_flags', [])) + ['-resource-dir=' + resource,
                                                 '-working-directory=' + str(unit.get('directory', root))]
         if unit.get('compiler'):
@@ -173,6 +180,8 @@ def check_c(root, config, catalog, report, expected=()):
         except Exception as error:
             report(path, 1, 'ER_CLANG', str(error))
             continue
+        if progress:
+            progress(f'C/C++ [{position}/{len(units)}] parsed in {time.monotonic() - started:.1f}s; checking {label}')
         covered.add(path)
         for inclusion in tree.get_includes():
             included = source_header(root, Path(inclusion.include.name).resolve(), config, report)
@@ -256,12 +265,12 @@ def check_c(root, config, catalog, report, expected=()):
                             report(file, node.location.line, 'ER_STATE_WRITE', 'Bulk write touches protected state')
                 elif node.kind in (CursorKind.DECL_REF_EXPR, CursorKind.MEMBER_REF_EXPR) and node.referenced:
                     reference = node.referenced
-                    dangerous = reference.spelling in sinks or qualified(reference) in adapters
+                    dangerous = reference.spelling in sinks or (adapters and qualified(reference) in adapters)
                     direct = any(a.kind == CursorKind.CALL_EXPR and a.referenced is not None and a.referenced == reference for a in ancestors
                                  if a.kind in (CursorKind.UNEXPOSED_EXPR, CursorKind.CALL_EXPR))
                     if dangerous and not direct and not model and not self_gate(ancestors, catalog, qualified, config, reference.spelling):
                         report(file, node.location.line, 'ER_UNCONTROLLED', 'Termination callback reference outside exit adapter')
-                elif node.kind in (CursorKind.BINARY_OPERATOR, CursorKind.COMPOUND_ASSIGNMENT_OPERATOR):
+                elif protected and node.kind in (CursorKind.BINARY_OPERATOR, CursorKind.COMPOUND_ASSIGNMENT_OPERATOR):
                     children = list(node.get_children())
                     tokens = [token.spelling for token in node.get_tokens()]
                     refs = {c.spelling for c in walk(children[0]) if c.kind == CursorKind.MEMBER_REF_EXPR} if children else set()
@@ -274,6 +283,8 @@ def check_c(root, config, catalog, report, expected=()):
                         report(file, node.location.line, 'ER_RETURN', 'Active task entry return needs a reason-bearing boundary')
                 elif node.kind == CursorKind.CXX_THROW_EXPR and list(node.get_children()) and not model:
                     report(file, node.location.line, 'ER_EXCEPTION', 'Explicit native throw needs a reason-bearing boundary')
+        if progress:
+            progress(f'C/C++ [{position}/{len(units)}] checked {label} in {time.monotonic() - started:.1f}s')
     # Headers outside every real translation unit are parsed in the nearest
     # package's actual compiler context; unregistered implementation files fail.
     for missing in sorted(set(expected) - covered):
@@ -291,7 +302,7 @@ def check_c(root, config, catalog, report, expected=()):
         # or rechecking adapters that belong to other translation units.
         extra = dict(config, units=[dict(context, file=str(missing), arguments=list(context['arguments']) + ['-x', 'c++-header'])],
                      compile_commands=[], compile_roots=[], mdk=None, partial=True)
-        check_c(root, extra, catalog, report)
+        check_c(root, extra, catalog, report, progress=progress)
     if config.get('partial'):
         return
     for name in callback_models.keys() - callback_found:

@@ -3,6 +3,8 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+import subprocess
+import sys
 
 from exit_reason.checker import check_project, syntax_hash
 
@@ -215,6 +217,28 @@ class Checker(unittest.TestCase):
         (self.root / 'src/unused.hpp').write_text('#include <cstdlib>\ninline void quit(){std::exit(3);}\n')
         self.config['c'] = {'units':[{'file':'src/sample.cpp','arguments':['-std=c++17']}]}
         self.assertIn('ER_UNCONTROLLED', self.rules(''))
+
+    def test_cli_progress_keeps_json_output_machine_readable(self):
+        self.check('')
+        command = [sys.executable, '-m', 'exit_reason', 'check', '--config',
+                   str(self.root / 'check.json'), '--phase', 'source', '--json']
+        result = subprocess.run(command, capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(result.stdout), [])
+        self.assertIn('Checking Python', result.stderr)
+        self.assertIn('Finished: 0 violation(s)', result.stderr)
+        result = subprocess.run(command + ['--quiet'], capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(result.stdout), [])
+        self.assertEqual(result.stderr, '')
+
+    def test_external_compilation_units_are_excluded_without_merging_owned_variants(self):
+        from exit_reason.clangcheck import units_for
+        source = str(self.root / 'owned.cpp')
+        entries = [dict(file=file, directory=str(self.root), arguments=['c++', *flags, '-c', file])
+                   for file, flags in [(source, []), (source, ['-DOTHER_CONTEXT']), ('/external/library.cpp', [])]]
+        (self.root / 'compile_commands.json').write_text(json.dumps(entries))
+        units = units_for(self.root, {'compile_commands':['compile_commands.json']}, self.fail)
+        self.assertEqual([u['file'] for u in units], [source, source])
+        self.assertNotEqual(units[0]['arguments'], units[1]['arguments'])
 
     def test_owned_native_file_without_compiler_configuration_is_an_error(self):
         self.config['owned'] = {'roots':['src']}

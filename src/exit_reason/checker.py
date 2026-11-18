@@ -536,7 +536,7 @@ class PythonEffects:
         return False
 
 
-def check_project(config_path, phase='all', root_override=None):
+def check_project(config_path, phase='all', root_override=None, progress=None):
     config_path = Path(config_path).resolve()
     config = json.loads(config_path.read_text())
     root = Path(root_override).resolve() if root_override else (config_path.parent / config.get('root', '.')).resolve()
@@ -554,6 +554,8 @@ def check_project(config_path, phase='all', root_override=None):
         if not file.is_file() or hashlib.sha256(file.read_bytes()).hexdigest() != model['sha256']:
             report(file, 1, 'ER_MODEL_CHANGED', 'External dependency version/effect model requires review')
     catalog = load_catalog((config_path.parent if config.get('catalog_relative_to_config') else root) / config['catalog'])
+    if progress:
+        progress('Discovering owned sources')
     from .coverage import owned_sources
     sources = owned_sources(root, config.get('owned', {}))
     python = config.get('python', {})
@@ -566,14 +568,22 @@ def check_project(config_path, phase='all', root_override=None):
     from .shellcheck import check_shell
     shell = dict(config.get('shell', {}))
     shell['paths'] = sorted(set(shell.get('paths', [])) | {str(p.relative_to(root)) for p in sources['shell']})
+    if progress:
+        progress('Checking Shell and embedded Python')
     embedded = check_shell(root, shell, catalog, report) or []
+    if progress:
+        progress(f'Checking Python ({len(paths)} files, {len(embedded)} embedded programs)')
     checker = PythonEffects(root, python, catalog, report)
     checker.load(paths + embedded)
     checker.check()
     from .syntaxcheck import check_syntax
+    if progress:
+        progress('Checking JavaScript and CMake')
     check_syntax(sources['javascript'], 'javascript', report)
     check_syntax(sources['cmake'], 'cmake', report)
     if phase == 'all':
         from .clangcheck import check_c
-        check_c(root, config.get('c', {}), catalog, report, expected=sources['native'])
+        check_c(root, config.get('c', {}), catalog, report, expected=sources['native'], progress=progress)
+    if progress:
+        progress(f'Finished: {len(issues)} violation(s)')
     return sorted(issues, key=lambda item: (item['file'], item['line'], item['rule']))
