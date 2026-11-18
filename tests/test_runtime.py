@@ -14,6 +14,35 @@ CATALOG = {'STOP': dict(scope='process', outcome='stopped', description='Stop pr
 
 
 class Runtime(unittest.TestCase):
+    def test_callback_guard_recovers_and_preserves_arguments(self):
+        recorder = Recorder(CATALOG, 'test')
+        def fail(value):
+            raise ValueError('bad data')
+        guarded = recorder.guard('STOP', fail, lambda error, value: (str(error), value))
+        self.assertEqual(guarded(12), ('bad data', 12))
+        self.assertEqual(recorder.latest()['code'], 'STOP')
+
+    def test_callback_guard_contains_handler_errors_and_preserves_interrupts(self):
+        recorder = Recorder(CATALOG, 'test')
+        def fail(*args):
+            raise ValueError('bad data')
+        self.assertIsNone(recorder.guard('STOP', fail, fail)())
+        self.assertEqual(recorder.latest()['evidence']['handler_error'], 'ValueError')
+        def interrupt():
+            raise KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            recorder.guard('STOP', interrupt, fail)()
+
+    def test_native_guard_contains_standard_and_nonstandard_exceptions(self):
+        import exit_reason
+        include = Path(exit_reason.__file__).parent / 'include'
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'guard.cpp'
+            binary = Path(directory) / 'guard'
+            source.write_text('#include <exit_reason.hpp>\n#include <stdexcept>\nint main(){int count=0; auto f=exit_reason::guard<int>("STOP", [](int n)->int{if(n==1)throw std::runtime_error("x"); if(n==2)throw 42; return n;}, [&count](const char*) noexcept {++count; return -1;}); return (f(7)==7 && f(1)==-1 && f(2)==-1 && count==2)?0:1;}\n')
+            subprocess.run(['c++','-std=c++17','-I'+str(include),str(source),'-o',str(binary)],check=True,capture_output=True)
+            subprocess.run([str(binary)],check=True,capture_output=True)
+
     def test_gate_records_before_action_and_preserves_result(self):
         recorder = Recorder(CATALOG, 'test')
         def action():

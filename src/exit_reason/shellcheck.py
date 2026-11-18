@@ -89,6 +89,10 @@ def check_shell(root, config, catalog, report):
         stopping = (any(n in ('kill', 'killall', 'pkill') for n in names) or
                     ('systemctl' in names and any(w in ('stop', 'restart', 'kill') for w in words)) or
                     (names[0] == 'exit') or (names[0] == 'return' and words[1:] and words[1:] != ['0']))
+        controls_process = (any(n in ('kill', 'killall', 'pkill') for n in names) or
+                            ('systemctl' in names and any(w in ('stop', 'restart', 'kill') for w in words)))
+        if controls_process and 'control_paths' in config and str(path.relative_to(root)) not in config['control_paths']:
+            report(path, line, 'ER_BOUNDARY', 'Process control is outside the fixed shell execution boundary')
         if stopping and not permitted:
             report(path, line, 'ER_UNCONTROLLED', 'Shell termination must consume a reason through exit-reason exec')
         interpreters = ('python', 'python3', 'perl', 'ruby', 'node')

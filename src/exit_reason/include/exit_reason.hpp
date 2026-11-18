@@ -4,8 +4,28 @@
 #include <string>
 #include <utility>
 #include <type_traits>
+#include <exception>
+#include <functional>
 
 namespace exit_reason {
+template<class... Args, class Action, class Failure>
+auto guard(const char* code, Action action, Failure failure) {
+  using Result = std::invoke_result_t<Action&, Args...>;
+  static_assert(std::is_nothrow_invocable_r_v<Result, Failure&, const char*>,
+                "Callback failure handler must be noexcept and return the callback result type");
+  return std::function<Result(Args...)>([code, action = std::move(action), failure = std::move(failure)](Args... args) mutable -> Result {
+    try {
+      return std::invoke(action, std::forward<Args>(args)...);
+    } catch (const std::exception& error) {
+      std::fprintf(stderr, "NAV_EXIT code=%s exception=%s\n", code, error.what());
+      return failure(error.what());
+    } catch (...) {
+      std::fprintf(stderr, "NAV_EXIT code=%s exception=unknown\n", code);
+      return failure("unknown exception");
+    }
+  });
+}
+
 inline void record(const char* code) {
   std::fprintf(stderr, "NAV_EXIT code=%s\n", code);
 }

@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 
 from .runtime import load_catalog
+from .policy import boundary_allows, PYTHON_LOW_LEVEL, PYTHON_CALLBACKS, PYTHON_REPLACE
 
 
 def syntax_hash(node):
@@ -61,6 +62,7 @@ class PythonEffects:
                       'builtins.quit': 'process.exit', 'os.kill': 'process.signal', 'os.killpg': 'process.signal', 'os.abort': 'process.exit',
                       'posix._exit': 'process.exit', 'signal.raise_signal': 'process.signal',
                       '_thread.interrupt_main': 'process.external_signal',
+                      '_thread.exit': 'process.exit',
                       'argparse.ArgumentParser.error': 'process.exit', 'argparse.ArgumentParser.exit': 'process.exit',
                       'exit_reason.signals.received_signal': 'process.external_signal'}
         self.sinks.update(config.get('sinks', {}))
@@ -386,6 +388,32 @@ class PythonEffects:
         owned = set(model.get('effects', [])) if model else set()
         if isinstance(node, ast.Call):
             targets = self.resolve(function, node.func)
+            guards = {'exit_reason.Recorder.guard', 'exit_reason.runtime.Recorder.guard'}
+            if targets & guards:
+                self.verify_gate(function, node.args[0] if node.args else None, bindings)
+                for action in node.args[1:3]:
+                    if isinstance(action, ast.Lambda):
+                        self.visit(function, action.body, set(), bindings, work)
+                    else:
+                        synthetic = ast.copy_location(ast.Call(func=action, args=[], keywords=[]), node)
+                        self.enqueue(function, synthetic, self.resolve(function, action), set(), bindings, work)
+                return
+            if self.config.get('low_level') and (targets & PYTHON_LOW_LEVEL or any(t.startswith(('ctypes.', 'cffi.')) for t in targets)):
+                self.issue(function, node, 'ER_LOW_LEVEL', 'Dynamic code or native FFI is forbidden in application code')
+            if self.config.get('low_level') and targets & PYTHON_REPLACE and not boundary_allows(self.config, 'process.replace', function.name):
+                self.issue(function, node, 'ER_BOUNDARY', 'Process replacement is restricted to fixed launch entrypoints')
+            if self.config.get('callbacks'):
+                name = spelling(node.func).rsplit('.', 1)[-1]
+                position = PYTHON_CALLBACKS.get(name)
+                callback = next((kw.value for kw in node.keywords if kw.arg == 'callback'), None)
+                if callback is None and position is not None and len(node.args) > position:
+                    callback = node.args[position]
+                if 'threading.Thread' in targets:
+                    callback = next((kw.value for kw in node.keywords if kw.arg == 'target'), None)
+                    if callback is None and len(node.args) > 1:
+                        callback = node.args[1]
+                if callback is not None and not (isinstance(callback, ast.Call) and self.resolve(function, callback.func) & guards):
+                    self.issue(function, node, 'ER_CALLBACK', 'Callback or thread target must have an exception guard')
             gate = any(t in ('exit_reason.Recorder.run', 'exit_reason.runtime.Recorder.run') for t in targets)
             if gate:
                 if len(node.args) < 2:
@@ -405,7 +433,7 @@ class PythonEffects:
             if any(t in ('exit_reason.Recorder.result', 'exit_reason.runtime.Recorder.result',
                          'exit_reason.Recorder.exception', 'exit_reason.runtime.Recorder.exception') for t in targets):
                 self.verify_gate(function, node.args[0] if node.args else None, bindings)
-            effects = self.sink_effects(targets)
+            effects = self.sink_effects(targets | {self.canonical(function, node.func)})
             if targets & {'setattr', 'delattr', 'builtins.setattr', 'builtins.delattr'} and len(node.args) > 1:
                 member = node.args[1]
                 if not isinstance(member, ast.Constant) or not isinstance(member.value, str):
@@ -446,13 +474,16 @@ class PythonEffects:
                 for argument in node.args + [kw.value for kw in node.keywords]:
                     if not isinstance(argument, (ast.Name, ast.Attribute)):
                         continue
-                    references = self.resolve(function, argument)
+                    references = self.resolve(function, argument) | {self.canonical(function, argument)}
                     if self.sink_effects(references):
                         self.issue(function, node, 'ER_DYNAMIC', 'Termination callback passed to an unmodeled external call')
                     for reference in references:
                         callback_model = self.adapter(reference)
                         if callback_model and callback_model.get('effects') and not targets & set(callback_model.get('registered_with', [])):
                             self.issue(function, node, 'ER_UNCONTROLLED', f'Exit adapter used as an unapproved callback: {reference}')
+            for effect in effects:
+                if not boundary_allows(self.config, effect, function.name):
+                    self.issue(function, node, 'ER_BOUNDARY', f'{effect} is outside its fixed execution boundary: {function.name}')
             if not effects <= permits | owned:
                 self.issue(function, node, 'ER_UNCONTROLLED',
                            f'Exit outside boundary: {sorted(targets)} effects={sorted(effects - permits - owned)}')
@@ -477,6 +508,9 @@ class PythonEffects:
                     effect = model['effect'] if isinstance(model, dict) else model
                     terminal = not isinstance(model, dict) or (
                         isinstance(node.value, ast.Constant) and node.value.value in model.get('values', []))
+                    initializing = getattr(function.node, 'name', '') == '__init__'
+                    if terminal and fnmatch.fnmatchcase(target_name, pattern) and not initializing and not boundary_allows(self.config, effect, function.name):
+                        self.issue(function, node, 'ER_BOUNDARY', f'{effect} state write is outside its fixed execution boundary: {function.name}')
                     if terminal and fnmatch.fnmatchcase(target_name, pattern) and effect not in permits | owned:
                         if function.node.name != '__init__' if hasattr(function.node, 'name') else True:
                             self.issue(function, node, 'ER_STATE_WRITE', f'Protected state write: {spelling(target)}')

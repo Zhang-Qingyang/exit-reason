@@ -249,6 +249,71 @@ class Checker(unittest.TestCase):
     def test_cli_validation_exit_requires_a_boundary(self):
         self.assertIn('ER_UNCONTROLLED', self.rules("import argparse\ndef f():\n p=argparse.ArgumentParser()\n p.error('bad')\n"))
 
+    def test_valid_reason_does_not_grant_a_new_execution_boundary(self):
+        self.config['python']['boundaries'] = {'process.stopped':['app.main']}
+        source = "from exit_reason import Recorder\nimport sys\nr=Recorder({},'x')\ndef worker():\n r.run('STOP',sys.exit,1)\n"
+        self.assertIn('ER_BOUNDARY', self.rules(source))
+        self.assertNotIn('ER_BOUNDARY', self.rules(source.replace('worker()', 'main()')))
+
+    def test_python_thread_requires_a_guard_that_does_not_authorize_raw_exits(self):
+        self.config['python']['callbacks'] = True
+        source = "from exit_reason import Recorder\nimport threading\nr=Recorder({},'x')\ndef worker():\n pass\ndef error(*args):\n pass\nthreading.Thread(target=worker)\n"
+        self.assertIn('ER_CALLBACK', self.rules(source))
+        source = source.replace('target=worker', "target=r.guard('STOP',worker,error)")
+        self.assertEqual(self.check(source), [])
+        self.assertIn('ER_UNCONTROLLED', self.rules(source.replace('def worker():\n pass', 'def worker():\n import sys\n sys.exit(1)')))
+
+    def test_ffi_is_not_a_business_layer_operation(self):
+        self.config['python']['low_level'] = True
+        self.assertIn('ER_LOW_LEVEL', self.rules('import ctypes\nlib=ctypes.CDLL(None)\n'))
+
+    def test_process_replacement_is_only_a_launch_entrypoint_operation(self):
+        self.config['python']['low_level'] = True
+        self.config['python']['boundaries'] = {'process.replace':['app.main']}
+        source = 'import os\ndef worker():\n os.execv("/bin/true",["true"])\n'
+        self.assertIn('ER_BOUNDARY', self.rules(source))
+        self.assertNotIn('ER_BOUNDARY', self.rules(source.replace('worker()', 'main()')))
+
+    def test_shell_reason_does_not_authorize_a_new_control_script(self):
+        self.config['shell'] = {'paths':['deploy.sh'],'control_paths':[]}
+        (self.root / 'deploy.sh').write_text('python -m exit_reason exec --code STOP -- sudo systemctl stop navigation.service\n')
+        self.assertIn('ER_BOUNDARY', self.rules(''))
+        self.config['shell']['control_paths'] = ['deploy.sh']
+        self.assertEqual(self.check(''), [])
+
+    def test_field_specific_effect_survives_publisher_type_resolution(self):
+        self.config['python']['sinks']['*.publisher.publish'] = 'operation.canceled'
+        self.config['python']['boundaries'] = {'operation.canceled':[]}
+        source = "from exit_reason import Recorder\nr=Recorder({},'x')\nclass Worker:\n def __init__(self,node):\n  self.publisher=node.create_publisher()\n def stop(self):\n  r.run('CANCEL',self.publisher.publish)\n"
+        self.assertIn('ER_BOUNDARY', self.rules(source))
+        self.config['python']['boundaries']['operation.canceled'] = ['app.Worker.stop']
+        self.assertEqual(self.check(source), [])
+
+    def test_native_system_call_and_assembly_are_rejected(self):
+        self.config['c'] = {'low_level':True,'units':[{'file':'sample.cpp','arguments':['-std=c++17']}]}
+        (self.root / 'sample.cpp').write_text('#include <unistd.h>\n#include <sys/syscall.h>\nvoid f(){syscall(SYS_exit_group,73); asm("nop");}\n')
+        self.assertIn('ER_LOW_LEVEL', self.rules(''))
+
+    def test_native_shutdown_needs_both_a_reason_and_a_fixed_boundary(self):
+        import exit_reason
+        include = Path(exit_reason.__file__).parent / 'include'
+        self.catalog['STOP']['effects'] = ['node.shutdown']
+        (self.root / 'catalog.json').write_text(json.dumps(self.catalog))
+        self.config['c'] = {'boundaries':{'node.shutdown':['main']},'units':[{'file':'sample.cpp','arguments':['-std=c++17','-I'+str(include)]}]}
+        (self.root / 'sample.cpp').write_text('#include <exit_reason.hpp>\nnamespace rclcpp{void shutdown();}\nvoid worker(){exit_reason::run("STOP", []{rclcpp::shutdown();});}\n')
+        self.assertIn('ER_BOUNDARY', self.rules(''))
+
+    def test_native_callback_registration_requires_an_exception_guard(self):
+        import exit_reason
+        include = Path(exit_reason.__file__).parent / 'include'
+        self.config['c'] = {'callbacks':True,'units':[{'file':'sample.cpp','arguments':['-std=c++17','-I'+str(include)]}]}
+        source = '#include <exit_reason.hpp>\ntemplate<class F>void create_wall_timer(int,F){}\nvoid f(){create_wall_timer(1, []{});}\n'
+        (self.root / 'sample.cpp').write_text(source)
+        self.assertIn('ER_CALLBACK', self.rules(''))
+        source = source.replace('1, []{}', '1, exit_reason::guard<>("STOP", []{}, [](const char*) noexcept {})')
+        (self.root / 'sample.cpp').write_text(source)
+        self.assertEqual(self.check(''), [])
+
     def test_native_and_shell_bypasses(self):
         self.config['python']['paths'] = []
         (self.root / 'sample.c').write_text('#include <stdlib.h>\nvoid task(void){exit(1);}\n')

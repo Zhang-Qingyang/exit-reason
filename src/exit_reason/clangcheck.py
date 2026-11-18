@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import time
 from functools import lru_cache
+from .policy import boundary_allows, NATIVE_LOW_LEVEL, native_callback_position, guarded_native
 
 
 def qualified(cursor):
@@ -225,24 +226,26 @@ def check_c(root, config, catalog, report, expected=(), progress=None):
                     arguments = list(node.get_arguments())
                     if called.startswith('exit_reason::') and target.location.file and in_project(target.location.file.name, root):
                         report(file, node.location.line, 'ER_GATE', 'Application declaration cannot impersonate the SDK')
-                    if called in ('exit_reason::fail', 'exit_reason::exit_process', 'exit_reason::record', 'exit_reason::run', 'exit_reason::result'):
+                    if called in ('exit_reason::fail', 'exit_reason::exit_process', 'exit_reason::record', 'exit_reason::run', 'exit_reason::result', 'exit_reason::guard'):
                         values = [t.spelling for t in arguments[0].get_tokens()] if arguments else []
                         code = values[0][1:-1] if len(values) == 1 and values[0].startswith('"') else None
                         parameter = list(function.get_arguments())[model['reason_argument']].spelling if model and 'reason_argument' in model else None
                         propagated = model and values == [parameter] and model.get('reason_kind') == 'catalog_string'
                         if code not in catalog and not propagated:
                             report(file, node.location.line, 'ER_REASON', f'Unregistered/unresolved native reason: {code}')
+                        if called == 'exit_reason::exit_process' and code in catalog and 'process.exit' not in catalog[code].get('effects', []):
+                            report(file, node.location.line, 'ER_UNCONTROLLED', 'Reason does not permit terminating a process')
                     elif called in adapters:
                         target_model = adapters[called]
                         if 'reason_argument' not in target_model:
                             if not set(target_model.get('effects', [])) <= set((model or {}).get('effects', [])):
                                 report(file, node.location.line, 'ER_UNCONTROLLED', f'Internal exit adapter called without a reason: {called}')
                         else:
-                            position = target_model['reason_argument']
-                            refs = {c.referenced.spelling for c in walk(arguments[position])
-                                    if c.kind == CursorKind.DECL_REF_EXPR and c.referenced} if len(arguments) > position else set()
+                            reason_position = target_model['reason_argument']
+                            refs = {c.referenced.spelling for c in walk(arguments[reason_position])
+                                    if c.kind == CursorKind.DECL_REF_EXPR and c.referenced} if len(arguments) > reason_position else set()
                             if target_model.get('reason_kind') == 'catalog_string':
-                                tokens = list(arguments[position].get_tokens()) if len(arguments) > position else []
+                                tokens = list(arguments[reason_position].get_tokens()) if len(arguments) > reason_position else []
                                 code = tokens[0].spelling[1:-1] if len(tokens) == 1 and tokens[0].spelling.startswith('"') else None
                                 if code not in target_model.get('reason_ids', []):
                                     report(file, node.location.line, 'ER_REASON', f'Invalid reason passed to {called}: {code}')
@@ -258,6 +261,16 @@ def check_c(root, config, catalog, report, expected=(), progress=None):
                             report(file, node.location.line, 'ER_DYNAMIC', f'Indirect native call needs a bounded target model: {name} slot={short}')
                     if short in ('system', 'popen', 'execl', 'execlp', 'execv', 'execvp', 'execve'):
                         report(file, node.location.line, 'ER_DYNAMIC', 'Native command evaluation needs a bounded action model')
+                    if config.get('low_level') and short in NATIVE_LOW_LEVEL:
+                        report(file, node.location.line, 'ER_LOW_LEVEL', f'Low-level process control is forbidden in application code: {called}')
+                    if short in sinks or called == 'exit_reason::exit_process':
+                        effect = {'shutdown': 'node.shutdown', 'try_shutdown': 'node.shutdown',
+                                  'kill': 'process.signal', 'raise': 'process.signal'}.get(short, 'process.exit')
+                        if not boundary_allows(config, effect, name):
+                            report(file, node.location.line, 'ER_BOUNDARY', f'{effect} is outside its fixed execution boundary: {name}')
+                    callback_position = native_callback_position(called, short) if config.get('callbacks') else None
+                    if callback_position is not None and len(arguments) > callback_position and not guarded_native(arguments[callback_position], callback_models, callback_model or {}):
+                        report(file, node.location.line, 'ER_CALLBACK', f'Callback must have an exception guard: {called}')
                     if short in ('memcpy', 'memset', 'memmove') and arguments and not model:
                         refs = {c.spelling for c in walk(arguments[0]) if c.kind == CursorKind.MEMBER_REF_EXPR}
                         record = arguments[0].type.get_canonical().spelling
@@ -265,7 +278,14 @@ def check_c(root, config, catalog, report, expected=(), progress=None):
                             report(file, node.location.line, 'ER_STATE_WRITE', 'Bulk write touches protected state')
                 elif node.kind in (CursorKind.DECL_REF_EXPR, CursorKind.MEMBER_REF_EXPR) and node.referenced:
                     reference = node.referenced
+                    if config.get('low_level') and reference.spelling in NATIVE_LOW_LEVEL:
+                        report(file, node.location.line, 'ER_LOW_LEVEL', f'Low-level control reference is forbidden: {reference.spelling}')
                     dangerous = reference.spelling in sinks or (adapters and qualified(reference) in adapters)
+                    if reference.spelling in sinks:
+                        effect = {'shutdown': 'node.shutdown', 'try_shutdown': 'node.shutdown',
+                                  'kill': 'process.signal', 'raise': 'process.signal'}.get(reference.spelling, 'process.exit')
+                        if not boundary_allows(config, effect, name):
+                            report(file, node.location.line, 'ER_BOUNDARY', f'{effect} reference is outside its fixed execution boundary: {name}')
                     direct = any(a.kind == CursorKind.CALL_EXPR and a.referenced is not None and a.referenced == reference for a in ancestors
                                  if a.kind in (CursorKind.UNEXPOSED_EXPR, CursorKind.CALL_EXPR))
                     if dangerous and not direct and not model and not self_gate(ancestors, catalog, qualified, config, reference.spelling):
@@ -283,6 +303,8 @@ def check_c(root, config, catalog, report, expected=(), progress=None):
                         report(file, node.location.line, 'ER_RETURN', 'Active task entry return needs a reason-bearing boundary')
                 elif node.kind == CursorKind.CXX_THROW_EXPR and list(node.get_children()) and not model:
                     report(file, node.location.line, 'ER_EXCEPTION', 'Explicit native throw needs a reason-bearing boundary')
+                elif config.get('low_level') and node.kind.name in ('ASM_STMT', 'GCC_ASM_STMT', 'MS_ASM_STMT'):
+                    report(file, node.location.line, 'ER_LOW_LEVEL', 'Inline assembly is forbidden in application code')
         if progress:
             progress(f'C/C++ [{position}/{len(units)}] checked {label} in {time.monotonic() - started:.1f}s')
     # Headers outside every real translation unit are parsed in the nearest

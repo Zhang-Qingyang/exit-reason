@@ -11,6 +11,7 @@ import time
 import uuid
 import sys
 import atexit
+from functools import wraps
 
 
 class ReasonError(RuntimeError, ValueError):
@@ -130,6 +131,21 @@ class Recorder:
         self.record(code, subject_id=subject_id, evidence=evidence,
                     incident_id=incident_id, caused_by=caused_by)
         return action(*args, **kwargs)
+
+    def guard(self, code, action, on_error):
+        @wraps(action)
+        def guarded(*args, **kwargs):
+            try:
+                return action(*args, **kwargs)
+            except Exception as error:
+                try:
+                    self.record(code, evidence={'callback': getattr(action, '__qualname__', type(action).__name__),
+                                                'error': str(error), 'cause_code': getattr(error, 'code', None)})
+                    return on_error(error, *args, **kwargs)
+                except Exception as failure:
+                    self.record(code, evidence={'handler_error': type(failure).__name__})
+                    return None
+        return guarded
 
     def exception(self, code, message, kind='error'):
         self.record(code, evidence={'message': str(message)})
