@@ -1,0 +1,239 @@
+"""Native semantic checks use libclang, never text-search as a parser fallback."""
+import hashlib
+import fnmatch
+import json
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+from functools import lru_cache
+
+
+def qualified(cursor):
+    names = [cursor.spelling]
+    parent = cursor.semantic_parent
+    while parent and parent.spelling and parent.kind.name != 'TRANSLATION_UNIT':
+        names.append(parent.spelling)
+        parent = parent.semantic_parent
+    return '::'.join(reversed(names))
+
+
+def semantic_hash(cursor):
+    tokens = [token.spelling for token in cursor.get_tokens() if token.kind.name != 'COMMENT']
+    return hashlib.sha256(json.dumps(tokens).encode()).hexdigest()
+
+
+def walk(cursor):
+    yield cursor
+    for child in cursor.get_children():
+        yield from walk(child)
+
+
+def walk_context(cursor, ancestors=()):
+    yield cursor, ancestors
+    for child in cursor.get_children():
+        yield from walk_context(child, (cursor,) + ancestors[:2])
+
+
+@lru_cache(maxsize=16384)
+def in_project(filename, root):
+    return Path(filename).resolve().is_relative_to(root)
+
+
+def project_nodes(cursor, root):
+    definitions = {'FUNCTION_DECL', 'CXX_METHOD', 'CONSTRUCTOR', 'DESTRUCTOR', 'FUNCTION_TEMPLATE'}
+    for child in cursor.get_children():
+        file = child.location.file
+        if file and not in_project(file.name, root):
+            continue
+        yield child
+        if child.kind.name not in definitions:
+            yield from project_nodes(child, root)
+
+
+def units_for(root, config, report):
+    units = list(config.get('units', []))
+    if config.get('mdk'):
+        from .mdk import units_from_mdk
+        try:
+            units.extend(units_from_mdk(root, config['mdk']))
+        except (OSError, ValueError) as error:
+            report(root, 1, 'ER_BUILD_CONFIG', str(error))
+    for database in config.get('compile_commands', []):
+        file = root / database
+        if not file.is_file():
+            report(file, 1, 'ER_BUILD_CONFIG', 'Missing compilation database')
+            continue
+        for unit in json.loads(file.read_text()):
+            path = Path(unit['file']).resolve()
+            if config.get('include') and not any(fnmatch.fnmatchcase(str(path), pattern) for pattern in config['include']):
+                continue
+            if any(fnmatch.fnmatchcase(str(path), pattern) for pattern in config.get('exclude', [])):
+                continue
+            arguments = unit.get('arguments') or shlex.split(unit['command'])
+            clean = []
+            skip = False
+            for argument in arguments[1:]:
+                if skip:
+                    skip = False
+                elif argument in ('-o', '-MF', '-MT', '-MQ'):
+                    skip = True
+                elif argument not in ('-c', str(path), '-MD', '-MMD', '-MP'):
+                    clean.append(argument)
+            units.append(dict(file=str(path), arguments=clean, directory=unit['directory'], compiler=arguments[0]))
+    return units
+
+
+def source_header(root, file, config, report):
+    for installed, source in config.get('header_roots', {}).items():
+        prefix = root / installed
+        if file.is_relative_to(prefix):
+            candidate = root / source / file.relative_to(prefix)
+            if candidate.is_file():
+                if candidate.read_bytes() != file.read_bytes():
+                    report(candidate, 1, 'ER_BUILD_STALE', 'Installed header differs from source; rebuild before checking')
+                return candidate
+    return file
+
+
+def check_c(root, config, catalog, report):
+    if not config:
+        return
+    try:
+        from clang.cindex import Index, CursorKind, Diagnostic
+    except ImportError:
+        report(root, 1, 'ER_CLANG', 'Install exit-reason[check]; native checking was not performed')
+        return
+    index = Index.create()
+    from .dev_assets import directory
+    resource = config.get('resource_directory') or str(directory() / 'usr/lib/llvm-18/lib/clang/18')
+    if not (Path(resource) / 'include/omp.h').is_file():
+        report(root, 1, 'ER_CLANG', 'Run exit-reason setup-checker for pinned Clang 18 builtin/OpenMP headers')
+        return
+    units = units_for(root, config, report)
+    if not units:
+        report(root, 1, 'ER_SCOPE', 'No native translation units selected')
+        return
+    adapters = config.get('adapters', {})
+    found = set()
+    callback_models = config.get('callback_models', {})
+    callback_found = set()
+    checked = set()
+    sinks = {'exit', '_Exit', '_exit', 'abort', 'quick_exit', 'terminate', 'kill', 'raise',
+             'shutdown', 'try_shutdown', 'cancel_goal_async', 'cancel_all_goals',
+             'canceled', 'terminate_current', 'terminate_all', 'NVIC_SystemReset', 'Error_Handler'}
+    sinks.update(config.get('sinks', []))
+    protected = config.get('protected_writes', {})
+    header_models = []
+    for model in config.get('header_models', []):
+        file = root / model['file']
+        if hashlib.sha256(file.read_bytes()).hexdigest() != model['sha256']:
+            report(file, 1, 'ER_MODEL_CHANGED', 'Platform header model requires review')
+        replacement = (Path(__file__).parent / 'analysis_headers' / model['sdk_header']
+                       if 'sdk_header' in model else root / model['replacement'])
+        if hashlib.sha256(replacement.read_bytes()).hexdigest() != model['replacement_sha256']:
+            report(replacement, 1, 'ER_MODEL_CHANGED', 'Platform replacement header changed')
+        header_models.append((str(file), replacement.read_text()))
+    for unit in units:
+        path = (root / unit['file']).resolve()
+        args = list(unit.get('arguments', [])) + ['-resource-dir=' + resource,
+                                                '-working-directory=' + str(unit.get('directory', root))]
+        if unit.get('compiler'):
+            builtin = subprocess.check_output([unit['compiler'], '-print-file-name=include'], text=True).strip()
+            args += ['-idirafter', builtin]
+        try:
+            tree = index.parse(str(path), args=args, unsaved_files=header_models)
+        except Exception as error:
+            report(path, 1, 'ER_CLANG', str(error))
+            continue
+        errors = [str(d) for d in tree.diagnostics if d.severity >= Diagnostic.Error]
+        if errors:
+            report(path, 1, 'ER_PARSE', '\n'.join(errors[:8]))
+            continue
+        functions = (c for c in project_nodes(tree.cursor, root) if c.kind in
+                     (CursorKind.FUNCTION_DECL, CursorKind.CXX_METHOD, CursorKind.CONSTRUCTOR,
+                      CursorKind.DESTRUCTOR, CursorKind.FUNCTION_TEMPLATE)
+                     and c.is_definition() and c.location.file)
+        for function in functions:
+            file = source_header(root, Path(function.location.file.name).resolve(), config, report)
+            if not file.is_relative_to(root) or any(fnmatch.fnmatchcase(str(file), p) for p in config.get('exclude', [])):
+                continue
+            identity = (str(file), function.extent.start.offset, qualified(function))
+            if identity in checked:
+                continue
+            checked.add(identity)
+            name = qualified(function)
+            model = adapters.get(name)
+            callback_model = callback_models.get(name)
+            if callback_model:
+                callback_found.add(name)
+                if semantic_hash(function) != callback_model.get('sha256'):
+                    report(file, function.location.line, 'ER_MODEL_CHANGED', f'Callback effect model requires review: {name}')
+            if model:
+                found.add(name)
+                if semantic_hash(function) != model.get('sha256'):
+                    report(file, function.location.line, 'ER_MODEL_CHANGED', f'Native adapter requires review: {name}')
+            for node, ancestors in walk_context(function):
+                if node.kind == CursorKind.CALL_EXPR:
+                    target = node.referenced
+                    called = qualified(target) if target else ''
+                    short = target.spelling if target else ''
+                    arguments = list(node.get_arguments())
+                    if called in ('exit_reason::fail', 'exit_reason::exit_process', 'exit_reason::record'):
+                        values = [t.spelling for t in arguments[0].get_tokens()] if arguments else []
+                        code = values[0][1:-1] if len(values) == 1 and values[0].startswith('"') else None
+                        parameter = list(function.get_arguments())[model['reason_argument']].spelling if model and 'reason_argument' in model else None
+                        propagated = model and values == [parameter] and model.get('reason_kind') == 'catalog_string'
+                        if code not in catalog and not propagated:
+                            report(file, node.location.line, 'ER_REASON', f'Unregistered/unresolved native reason: {code}')
+                    elif called in adapters:
+                        target_model = adapters[called]
+                        if 'reason_argument' not in target_model:
+                            if not set(target_model.get('effects', [])) <= set((model or {}).get('effects', [])):
+                                report(file, node.location.line, 'ER_UNCONTROLLED', f'Internal exit adapter called without a reason: {called}')
+                        else:
+                            position = target_model['reason_argument']
+                            refs = {c.referenced.spelling for c in walk(arguments[position])
+                                    if c.kind == CursorKind.DECL_REF_EXPR and c.referenced} if len(arguments) > position else set()
+                            if target_model.get('reason_kind') == 'catalog_string':
+                                tokens = list(arguments[position].get_tokens()) if len(arguments) > position else []
+                                code = tokens[0].spelling[1:-1] if len(tokens) == 1 and tokens[0].spelling.startswith('"') else None
+                                if code not in target_model.get('reason_ids', []):
+                                    report(file, node.location.line, 'ER_REASON', f'Invalid reason passed to {called}: {code}')
+                            else:
+                                codes = target_model.get('reason_codes', {})
+                                if not refs or not refs <= codes.keys() or not all(codes[v] in catalog for v in refs):
+                                    report(file, node.location.line, 'ER_REASON', f'Invalid reason passed to {called}: {sorted(refs)}')
+                    elif short in sinks and not ('process.exit' in (model or {}).get('effects', []) or
+                            (short in config.get('sinks', []) and 'task.revoked' in (model or {}).get('effects', []))):
+                        report(file, node.location.line, 'ER_UNCONTROLLED', f'Native exit outside checked adapter: {called}')
+                    elif target and target.kind in (CursorKind.VAR_DECL, CursorKind.PARM_DECL, CursorKind.FIELD_DECL):
+                        if short not in (callback_model or {}).get('slots', []):
+                            report(file, node.location.line, 'ER_DYNAMIC', f'Indirect native call needs a bounded target model: {name} slot={short}')
+                    if short in ('memcpy', 'memset', 'memmove') and arguments and not model:
+                        refs = {c.spelling for c in walk(arguments[0]) if c.kind == CursorKind.MEMBER_REF_EXPR}
+                        record = arguments[0].type.get_canonical().spelling
+                        if refs & protected.keys() or any(n in record for n in config.get('protected_records', [])):
+                            report(file, node.location.line, 'ER_STATE_WRITE', 'Bulk write touches protected state')
+                elif node.kind in (CursorKind.DECL_REF_EXPR, CursorKind.MEMBER_REF_EXPR) and node.referenced:
+                    reference = node.referenced
+                    dangerous = reference.spelling in sinks or qualified(reference) in adapters
+                    direct = any(a.kind == CursorKind.CALL_EXPR and a.referenced is not None and a.referenced == reference for a in ancestors
+                                 if a.kind in (CursorKind.UNEXPOSED_EXPR, CursorKind.CALL_EXPR))
+                    if dangerous and not direct and not model:
+                        report(file, node.location.line, 'ER_UNCONTROLLED', 'Termination callback reference outside exit adapter')
+                elif node.kind in (CursorKind.BINARY_OPERATOR, CursorKind.COMPOUND_ASSIGNMENT_OPERATOR):
+                    children = list(node.get_children())
+                    tokens = [token.spelling for token in node.get_tokens()]
+                    refs = {c.spelling for c in walk(children[0]) if c.kind == CursorKind.MEMBER_REF_EXPR} if children else set()
+                    for member in refs & protected.keys():
+                        if '=' in tokens and any(value in tokens for value in protected[member]) and not model:
+                            report(file, node.location.line, 'ER_STATE_WRITE', f'Protected terminal state written: {member}')
+                elif node.kind == CursorKind.RETURN_STMT and name in config.get('terminal_entries', []):
+                    report(file, node.location.line, 'ER_RETURN', 'Active task entry return needs a reason-bearing boundary')
+                elif node.kind == CursorKind.CXX_THROW_EXPR and list(node.get_children()) and not model:
+                    report(file, node.location.line, 'ER_EXCEPTION', 'Explicit native throw needs a reason-bearing boundary')
+    for name in callback_models.keys() - callback_found:
+        report(root, 1, 'ER_MODEL', f'Callback model was not checked: {name}')
+    for name in adapters.keys() - found:
+        report(root, 1, 'ER_MODEL', f'Native adapter was not checked: {name}')

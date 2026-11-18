@@ -1,0 +1,10 @@
+[
+  {
+    "url": "https://apt.llvm.org/jammy/pool/main/l/llvm-toolchain-18/libclang-common-18-dev_18.1.8~++20240731024944+3b5b5c1ec4a3-1~exp1~20240731145000.144_amd64.deb",
+    "sha256": "828b9a2b64634845374757a87ac4f2c0ddf362497e3ac52a3290393ee4d8971c"
+  },
+  {
+    "url": "https://apt.llvm.org/jammy/pool/main/l/llvm-toolchain-18/libomp-18-dev_18.1.8~++20240731024944+3b5b5c1ec4a3-1~exp1~20240731145000.144_amd64.deb",
+    "sha256": "fca538f2c7bc5270938589c337cfe98fe54eb126de2362cd1e392aa0d5c320ed"
+  }
+]
