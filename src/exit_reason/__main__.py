@@ -6,12 +6,18 @@ import subprocess
 import time
 
 from .runtime import Recorder, load_catalog, read_snapshots
+from .source import format_location, write_source_map
 
 
 def main():
     parser = argparse.ArgumentParser(prog='exit-reason')
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('setup-checker')
+    mapping = sub.add_parser('map-sources')
+    mapping.add_argument('--source', action='append', required=True)
+    mapping.add_argument('--install', required=True)
+    mapping.add_argument('--component', required=True)
+    mapping.add_argument('--root', required=True)
     show = sub.add_parser('show')
     show.add_argument('path', type=Path)
     show.add_argument('--json', action='store_true')
@@ -26,13 +32,22 @@ def main():
     emit.add_argument('--directory', required=True)
     emit.add_argument('--component', required=True)
     emit.add_argument('--code', required=True)
+    emit.add_argument('--source-file')
+    emit.add_argument('--source-line', type=int)
+    emit.add_argument('--source-function', default='<shell>')
     execute = sub.add_parser('exec')
     execute.add_argument('--catalog', required=True)
     execute.add_argument('--directory', required=True)
     execute.add_argument('--component', default='deployment')
     execute.add_argument('--code', required=True)
+    execute.add_argument('--source-file')
+    execute.add_argument('--source-line', type=int)
+    execute.add_argument('--source-function', default='<shell>')
     execute.add_argument('argv', nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.command == 'map-sources':
+        write_source_map(args.source, args.install, args.component, args.root)
+        return 0
     if args.command == 'setup-checker':
         from .dev_assets import setup
         print(setup())
@@ -59,7 +74,9 @@ def main():
         argv = args.argv[1:] if args.command == 'exec' and args.argv[:1] == ['--'] else getattr(args, 'argv', [])
         if args.command == 'exec' and not argv:
             parser.error('exec needs a command after --')
-        recorder.record(args.code, evidence={'argv': argv})
+        source = (dict(file=args.source_file, line=args.source_line, function=args.source_function)
+                  if args.source_file else dict(file='<command line>', line=0, function=args.command))
+        recorder.record(args.code, evidence={'argv': argv}, source=source, callers=[])
         result = recorder.flush()
         recorder.close()
         # A diagnostic write failure must never suppress the original action.
@@ -77,6 +94,14 @@ def main():
             for event in snapshot['events']:
                 print(f'  {event["timestamp"]} [{event["scope"]}/{event["outcome"]}] '
                       f'{event["code"]} subject={event["subject_id"]}: {event["description"]}')
+                build = event.get('build', {})
+                if build.get('revision'):
+                    print(f'    revision={build["revision"]} dirty={build.get("dirty")} root={build.get("root")}')
+                for label, location in [('source', event.get('source')), ('exception', event.get('exception_source'))]:
+                    if location:
+                        print(f'    {label}: {format_location(location)}')
+                for location in event.get('callers', []):
+                    print(f'    caller: {format_location(location)}')
                 if event.get('caused_by'):
                     print(f'    incident={event["incident_id"]} caused_by={event["caused_by"]}')
                 if event['evidence']:

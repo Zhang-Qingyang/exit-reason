@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "exit-reason"
-version = "0.3.0"
+version = "0.4.0"
 description = "Structured termination reasons and checked application exit boundaries"
 requires-python = ">=3.10"
 license = {text = "MIT"}
@@ -19,4 +19,4 @@ exit-reason = "exit_reason.__main__:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-exit_reason = ["include/*.hpp", "analysis_headers/*.h", "dev-assets.json", "*.bash"]
+exit_reason = ["include/*.hpp", "include/*.cmake", "analysis_headers/*.h", "dev-assets.json", "*.bash"]

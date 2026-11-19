@@ -12,24 +12,28 @@ import uuid
 import sys
 import atexit
 from functools import wraps
+from .source import stack_locations, exception_location, source_context, relative_location, source_mappings
 
 
 class ReasonError(RuntimeError, ValueError):
     def __init__(self, code, message):
         super().__init__(message)
         self.code = code
+        self.source = next(iter(stack_locations(1)), None)
 
 
 class ReasonOSError(OSError):
     def __init__(self, code, message):
         super().__init__(message)
         self.code = code
+        self.source = next(iter(stack_locations(1)), None)
 
 
 class ReasonExit(SystemExit):
     def __init__(self, reason_id, status):
         super().__init__(status)
         self.reason_id = reason_id
+        self.source = next(iter(stack_locations(1)), None)
 
 
 def load_catalog(path):
@@ -81,8 +85,10 @@ def json_safe(value, depth=0):
 
 
 class Recorder:
-    def __init__(self, catalog, component, directory=None, sink=None, history=32, journal=False):
+    def __init__(self, catalog, component, directory=None, sink=None, history=32, journal=False, source_root=None):
         self.catalog = load_catalog(catalog) if isinstance(catalog, (str, Path)) else catalog
+        self.build = source_context(catalog, source_root)
+        self.sources = source_mappings(self.build['root'])
         self.process_start = process_identity(os.getpid())
         self.component = component
         self.journal = journal
@@ -104,11 +110,17 @@ class Recorder:
             atexit.register(self.close)
             self.thread.start()
 
-    def record(self, code, *, subject_id='', evidence=None, incident_id=None, caused_by=None):
+    def record(self, code, *, subject_id='', evidence=None, incident_id=None, caused_by=None,
+               source=None, callers=None, exception_source=None):
         # No serializer, logger, filesystem or user callback runs on this path.
         try:
             code = str(getattr(code, 'value', code))
             definition = self.catalog.get(code)
+            locations = stack_locations() if source is None else []
+            source = source or next(iter(locations), None)
+            callers = locations[1:] if callers is None else callers
+            if exception_source is None and sys.exc_info()[1] is not None:
+                exception_source = exception_location(sys.exc_info()[1])
             event = dict(schema_version=1, event_id=uuid.uuid4().hex, code=code,
                          scope=definition['scope'] if definition else 'unresolved',
                          outcome=definition['outcome'] if definition else 'unresolved',
@@ -116,7 +128,9 @@ class Recorder:
                          component=self.component, instance_id=self.instance_id,
                          subject_id=str(subject_id), timestamp=datetime.now(timezone.utc).isoformat(),
                          monotonic_ns=time.monotonic_ns(), evidence=dict(evidence or {}),
-                         caused_by=caused_by)
+                         caused_by=caused_by, source=relative_location(source, self.build['root'], self.sources),
+                         callers=[relative_location(site, self.build['root'], self.sources) for site in callers],
+                         exception_source=relative_location(exception_source, self.build['root'], self.sources), build=self.build)
             event['incident_id'] = incident_id or event['event_id']
             with self.lock:
                 self.events.append(event)
@@ -133,6 +147,7 @@ class Recorder:
         return action(*args, **kwargs)
 
     def guard(self, code, action, on_error):
+        registration = stack_locations()
         @wraps(action)
         def guarded(*args, **kwargs):
             try:
@@ -140,10 +155,14 @@ class Recorder:
             except Exception as error:
                 try:
                     self.record(code, evidence={'callback': getattr(action, '__qualname__', type(action).__name__),
-                                                'error': str(error), 'cause_code': getattr(error, 'code', None)})
+                                                'error': str(error), 'cause_code': getattr(error, 'code', None)},
+                                source=next(iter(registration), None), callers=registration[1:],
+                                exception_source=exception_location(error))
                     return on_error(error, *args, **kwargs)
                 except Exception as failure:
-                    self.record(code, evidence={'handler_error': type(failure).__name__})
+                    self.record(code, evidence={'handler_error': type(failure).__name__},
+                                source=next(iter(registration), None), callers=registration[1:],
+                                exception_source=exception_location(failure))
                     return None
         return guarded
 
@@ -255,4 +274,4 @@ def project_recorder(file, component):
     if catalog is None:
         raise ValueError('Project exit reason catalog not found')
     directory = os.environ.get('NAV_EXIT_DIR') or os.environ.get('EXIT_REASON_DIR')
-    return Recorder(catalog, component, directory, journal=True)
+    return Recorder(catalog, component, directory, journal=True, source_root=file)
